@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -166,7 +167,12 @@ func (c *IntelGPUTop) consume(r io.Reader) {
 	for dec.More() {
 		var s gpuTopSample
 		if err := dec.Decode(&s); err != nil {
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return
+			}
+			var syntaxErr *json.SyntaxError
+			if errors.As(err, &syntaxErr) {
+				c.log.Warn("intel_gpu_top stream ended", "err", err)
 				return
 			}
 			c.log.Warn("intel_gpu_top decode", "err", err)
