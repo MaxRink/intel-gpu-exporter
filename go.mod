@@ -1,6 +1,6 @@
 module github.com/xsaveopt/intel_gpu_exporter
 
-go 1.26.12
+go 1.27.5
 
 require (
 	github.com/ebitengine/purego v0.11.3
