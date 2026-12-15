@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -153,36 +152,168 @@ func (c *IntelGPUTop) Stop() {
 	}
 }
 
-func (c *IntelGPUTop) consume(r io.Reader) {
+const (
+	maxGPUTopSampleBytes = 256 << 10
+	maxGPUTopStackDepth  = 1024
+)
 
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+func isSampleStartBoundary(prev byte) bool {
+	return prev == 0 || prev == '[' || prev == ',' || prev == '}' || prev == ']'
+}
+
+func canNestObject(prev byte, inArray bool) bool {
+	return prev == ':' || (inArray && (prev == '[' || prev == ','))
+}
+
+func (c *IntelGPUTop) consume(r io.Reader) {
 	br := bufio.NewReader(r)
-	dec := json.NewDecoder(br)
-	if t, err := dec.Token(); err != nil {
-		c.log.Warn("intel_gpu_top read opening token", "err", err)
-		return
-	} else if d, ok := t.(json.Delim); !ok || d != '[' {
-		c.log.Warn("intel_gpu_top unexpected opening token", "token", t)
-		return
+	var obj []byte
+	var stack []byte
+	var prev byte
+	depth, overflow := 0, 0
+	discarding, inStr, esc := false, false, false
+
+	pushContainer := func(b byte) {
+		if b == '{' {
+			depth++
+		}
+		if len(stack) < maxGPUTopStackDepth {
+			stack = append(stack, b)
+		} else {
+			overflow++
+		}
 	}
-	for dec.More() {
-		var s gpuTopSample
-		if err := dec.Decode(&s); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return
+	popBrace := func() {
+		if depth == 0 {
+			return
+		}
+		depth--
+		if overflow > 0 {
+			overflow--
+		} else {
+			for len(stack) > 0 {
+				top := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				if top == '{' {
+					break
+				}
 			}
-			var syntaxErr *json.SyntaxError
-			if errors.As(err, &syntaxErr) {
-				c.log.Warn("intel_gpu_top stream ended", "err", err)
-				return
+		}
+		if depth == 0 {
+			stack = stack[:0]
+			overflow = 0
+			discarding = false
+		}
+	}
+	popBracket := func() {
+		if overflow > 0 {
+			overflow--
+			return
+		}
+		if len(stack) > 0 && stack[len(stack)-1] == '[' {
+			stack = stack[:len(stack)-1]
+		}
+	}
+	inArray := func() bool {
+		if overflow > 0 {
+			return true
+		}
+		return len(stack) > 0 && stack[len(stack)-1] == '['
+	}
+	clearFraming := func() {
+		stack = stack[:0]
+		depth, overflow = 0, 0
+		discarding, inStr, esc = false, false, false
+	}
+	advance := func(b byte) {
+		switch {
+		case inStr && (b == '\n' || b == '\r'):
+			inStr, esc = false, false
+			prev = '"'
+		case esc:
+			esc = false
+		case inStr && b == '\\':
+			esc = true
+		case b == '"':
+			inStr = !inStr
+			if !inStr {
+				prev = '"'
 			}
-			c.log.Warn("intel_gpu_top decode", "err", err)
-			time.Sleep(500 * time.Millisecond)
+		case inStr:
+		case b == '{':
+			pushContainer('{')
+			prev = '{'
+		case b == '}':
+			popBrace()
+			prev = '}'
+		case b == '[':
+			pushContainer('[')
+			prev = '['
+		case b == ']':
+			popBracket()
+			prev = ']'
+		default:
+			if !isJSONSpace(b) {
+				prev = b
+			}
+		}
+	}
+
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			return
+		}
+		if !discarding && depth > 0 && len(obj) >= maxGPUTopSampleBytes {
+			c.log.Warn("intel_gpu_top sample exceeded max size, resetting parser", "limit", maxGPUTopSampleBytes)
+			obj = nil
+			discarding = true
+		}
+		if discarding {
+			if !inStr && b == '{' && !canNestObject(prev, inArray()) {
+				clearFraming()
+				obj = append(obj[:0], b)
+				pushContainer('{')
+				prev = '{'
+				continue
+			}
+			advance(b)
 			continue
 		}
-		c.mu.Lock()
-		c.latest = &s
-		c.mu.Unlock()
-		c.last.Store(time.Now().UnixNano())
+		if depth == 0 {
+			if b != '{' || !isSampleStartBoundary(prev) {
+				if !isJSONSpace(b) {
+					prev = b
+				}
+				continue
+			}
+		}
+		if inStr && (b == '\n' || b == '\r') {
+			c.log.Warn("intel_gpu_top unterminated string, resetting parser")
+			obj = obj[:0]
+			discarding = true
+			advance(b)
+			continue
+		}
+		obj = append(obj, b)
+		advance(b)
+		if depth > 0 {
+			continue
+		}
+		var s gpuTopSample
+		if err := json.Unmarshal(obj, &s); err != nil {
+			c.log.Warn("intel_gpu_top decode", "err", err)
+		} else {
+			c.mu.Lock()
+			c.latest = &s
+			c.mu.Unlock()
+			c.last.Store(time.Now().UnixNano())
+		}
+		obj = obj[:0]
 	}
 }
 

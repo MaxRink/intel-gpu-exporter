@@ -112,11 +112,12 @@ func TestIntelGPUTopConsumeTerminatedArray(t *testing.T) {
 	}
 }
 
-func TestIntelGPUTopConsumeRejectsNonArray(t *testing.T) {
+// A bare object stream is accepted on purpose: the splitter does not require
+// the surrounding array (see consume).
+func TestIntelGPUTopConsumeRejectsNonJSON(t *testing.T) {
 	for name, input := range map[string]string{
-		"object": `{"frequency":{"actual":1}}`,
-		"empty":  ``,
-		"junk":   `not json at all`,
+		"empty": ``,
+		"junk":  `not json at all`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := newTestGPUTop(t, "intel_gpu_top")
@@ -336,4 +337,172 @@ func TestIntelGPUTopAvailable(t *testing.T) {
 
 func TestIntelGPUTopStopWithoutStart(t *testing.T) {
 	newTestGPUTop(t, "intel_gpu_top").Stop()
+}
+
+func TestIntelGPUTopConsumeToleratesMalformedAndUnseparatedSamples(t *testing.T) {
+	c := newTestGPUTop(t, "intel_gpu_top")
+	stream := "[\n{\"rc6\":{\"value\":1}}\n{\"rc6\":{\"value\":oops}},\n{\"engines\":{\"a}\\\"{\":{\"busy\":2}},\"rc6\":{\"value\":3}}\n"
+	c.consume(strings.NewReader(stream))
+	if c.latest == nil || c.latest.RC6.Value != 3 || c.latest.Engines["a}\"{"].Busy != 2 {
+		t.Fatalf("latest = %+v, want the third sample despite the malformed second one", c.latest)
+	}
+}
+
+func TestIntelGPUTopConsumeRecoversFromUnbalancedInput(t *testing.T) {
+	t.Run("unclosed_string", func(t *testing.T) {
+		c := newTestGPUTop(t, "intel_gpu_top")
+		stream := "{\"rc6\":{\"value\":\"unterminated}\n{\"rc6\":{\"value\":42}}\n"
+		c.consume(strings.NewReader(stream))
+		if c.latest == nil || c.latest.RC6.Value != 42 {
+			t.Fatalf("latest = %+v, want rc6=42 after unterminated string", c.latest)
+		}
+	})
+
+	t.Run("unmatched_open_brace_bounded", func(t *testing.T) {
+		c := newTestGPUTop(t, "intel_gpu_top")
+		var sb strings.Builder
+		sb.WriteString("{\"broken\":{")
+		sample := "{\"rc6\":{\"value\":7}}\n"
+		for sb.Len() < maxGPUTopSampleBytes+len(sample)*4 {
+			sb.WriteString(sample)
+		}
+		sb.WriteString("{\"rc6\":{\"value\":99}}\n")
+		c.consume(strings.NewReader(sb.String()))
+		if c.latest == nil || c.latest.RC6.Value != 99 {
+			t.Fatalf("latest = %+v, want rc6=99 after bounded reset", c.latest)
+		}
+	})
+
+	t.Run("unclosed_string_nested_tail", func(t *testing.T) {
+		c := newTestGPUTop(t, "intel_gpu_top")
+		c.consume(strings.NewReader("{\"rc6\":{\"value\":97.25}}\n"))
+		lastBefore := c.last.Load()
+
+		c.consume(strings.NewReader("{\"period\":{\"unit\":\"ms\n},\"rc6\":{\"value\":12.5}}\n"))
+		if c.latest == nil || c.latest.RC6.Value != 97.25 {
+			t.Fatalf("latest = %+v, want prior rc6=97.25 preserved", c.latest)
+		}
+		if c.last.Load() != lastBefore {
+			t.Fatalf("last timestamp refreshed on nested tail: got %d, want %d", c.last.Load(), lastBefore)
+		}
+
+		c.consume(strings.NewReader("{\"period\":{\"unit\":\"ms\n},\"rc6\":{\"value\":12.5}}\n{\"rc6\":{\"value\":42}}\n"))
+		if c.latest == nil || c.latest.RC6.Value != 42 {
+			t.Fatalf("latest = %+v, want rc6=42 from following genuine sample", c.latest)
+		}
+	})
+
+	t.Run("size_limit_nested_tail", func(t *testing.T) {
+		c := newTestGPUTop(t, "intel_gpu_top")
+		c.consume(strings.NewReader("{\"rc6\":{\"value\":97.25}}\n"))
+		lastBefore := c.last.Load()
+
+		oversized := "{\"pad\":\"" + strings.Repeat("a", maxGPUTopSampleBytes) + "\",\"rc6\":{\"value\":12.5}}\n"
+		c.consume(strings.NewReader(oversized))
+		if c.latest == nil || c.latest.RC6.Value != 97.25 {
+			t.Fatalf("latest = %+v, want prior rc6=97.25 preserved", c.latest)
+		}
+		if c.last.Load() != lastBefore {
+			t.Fatalf("last timestamp refreshed on nested tail: got %d, want %d", c.last.Load(), lastBefore)
+		}
+
+		c.consume(strings.NewReader(oversized + "{\"rc6\":{\"value\":42}}\n"))
+		if c.latest == nil || c.latest.RC6.Value != 42 {
+			t.Fatalf("latest = %+v, want rc6=42 from following genuine sample", c.latest)
+		}
+	})
+
+	t.Run("size_limit_preserves_opening_brace", func(t *testing.T) {
+		c := newTestGPUTop(t, "intel_gpu_top")
+		stream := "{" + strings.Repeat(" ", maxGPUTopSampleBytes-1) + "{\"rc6\":{\"value\":42}}\n"
+		c.consume(strings.NewReader(stream))
+		if c.latest == nil || c.latest.RC6.Value != 42 {
+			t.Fatalf("latest = %+v, want rc6=42 when size-limit reset lands on next sample's opening brace", c.latest)
+		}
+	})
+
+	t.Run("size_limit_boundary_rejects_nested_brace", func(t *testing.T) {
+		c := newTestGPUTop(t, "intel_gpu_top")
+		c.consume(strings.NewReader("{\"rc6\":{\"value\":97.25}}\n"))
+		lastBefore := c.last.Load()
+
+		prefix := "{\"rc6\":"
+		stream := prefix + strings.Repeat(" ", maxGPUTopSampleBytes-len(prefix)) + "{\"value\":12.5}}\n"
+		c.consume(strings.NewReader(stream))
+		if c.latest == nil || c.latest.RC6.Value != 97.25 {
+			t.Fatalf("latest = %+v, want prior rc6=97.25 preserved", c.latest)
+		}
+		if c.last.Load() != lastBefore {
+			t.Fatalf("last timestamp refreshed on nested brace at size limit: got %d, want %d", c.last.Load(), lastBefore)
+		}
+	})
+
+	t.Run("unclosed_string_nested_array_tail", func(t *testing.T) {
+		c := newTestGPUTop(t, "intel_gpu_top")
+		c.consume(strings.NewReader("{\"rc6\":{\"value\":97.25}}\n"))
+		lastBefore := c.last.Load()
+
+		rejected := "{\"period\":{\"unit\":\"ms\n},\"items\":[[{}, {\"rc6\":{\"value\":12.5}}]]}\n"
+		c.consume(strings.NewReader(rejected))
+		if c.latest == nil || c.latest.RC6.Value != 97.25 {
+			t.Fatalf("latest = %+v, want prior rc6=97.25 preserved", c.latest)
+		}
+		if c.last.Load() != lastBefore {
+			t.Fatalf("last timestamp refreshed on nested array tail: got %d, want %d", c.last.Load(), lastBefore)
+		}
+
+		c.consume(strings.NewReader(rejected + ",{\"rc6\":{\"value\":42}}\n"))
+		if c.latest == nil || c.latest.RC6.Value != 42 {
+			t.Fatalf("latest = %+v, want rc6=42 from following genuine sample", c.latest)
+		}
+		if c.last.Load() <= lastBefore {
+			t.Fatalf("last timestamp not refreshed on genuine sample: got %d, want > %d", c.last.Load(), lastBefore)
+		}
+	})
+
+	t.Run("size_limit_nested_array_tail", func(t *testing.T) {
+		c := newTestGPUTop(t, "intel_gpu_top")
+		c.consume(strings.NewReader("{\"rc6\":{\"value\":97.25}}\n"))
+		lastBefore := c.last.Load()
+
+		oversized := "{\"pad\":\"" + strings.Repeat("a", maxGPUTopSampleBytes) + "\",\"items\":[{}, {\"rc6\":{\"value\":12.5}}]}\n"
+		c.consume(strings.NewReader(oversized))
+		if c.latest == nil || c.latest.RC6.Value != 97.25 {
+			t.Fatalf("latest = %+v, want prior rc6=97.25 preserved", c.latest)
+		}
+		if c.last.Load() != lastBefore {
+			t.Fatalf("last timestamp refreshed on oversized nested array tail: got %d, want %d", c.last.Load(), lastBefore)
+		}
+
+		c.consume(strings.NewReader(oversized + ",{\"rc6\":{\"value\":42}}\n"))
+		if c.latest == nil || c.latest.RC6.Value != 42 {
+			t.Fatalf("latest = %+v, want rc6=42 from following genuine sample", c.latest)
+		}
+		if c.last.Load() <= lastBefore {
+			t.Fatalf("last timestamp not refreshed on genuine sample: got %d, want > %d", c.last.Load(), lastBefore)
+		}
+	})
+
+	t.Run("size_limit_oversized_string_object_tail", func(t *testing.T) {
+		c := newTestGPUTop(t, "intel_gpu_top")
+		c.consume(strings.NewReader("{\"rc6\":{\"value\":97.25}}\n"))
+		lastBefore := c.last.Load()
+
+		oversized := "{\"pad\":\"" + strings.Repeat("a", maxGPUTopSampleBytes) + ",{}\"}\n"
+		c.consume(strings.NewReader(oversized))
+		if c.latest == nil || c.latest.RC6.Value != 97.25 {
+			t.Fatalf("latest = %+v, want prior rc6=97.25 preserved", c.latest)
+		}
+		if c.last.Load() != lastBefore {
+			t.Fatalf("last timestamp refreshed on oversized string tail: got %d, want %d", c.last.Load(), lastBefore)
+		}
+
+		c.consume(strings.NewReader(oversized + ",{\"rc6\":{\"value\":42}}\n"))
+		if c.latest == nil || c.latest.RC6.Value != 42 {
+			t.Fatalf("latest = %+v, want rc6=42 from following genuine sample", c.latest)
+		}
+		if c.last.Load() <= lastBefore {
+			t.Fatalf("last timestamp not refreshed on genuine sample: got %d, want > %d", c.last.Load(), lastBefore)
+		}
+	})
 }

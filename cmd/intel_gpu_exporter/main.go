@@ -73,16 +73,26 @@ func main() {
 
 	sources := []collector.Source{
 		collector.NewInfo(gpus),
-		collector.NewI915Sysfs(gpus),
-		collector.NewXeSysfs(gpus),
-		collector.NewHwmon(gpus),
-		collector.NewPCIe(gpus),
-		collector.NewMemory(gpus),
+		// Reads in these sources resume a runtime-suspended GPU; gate them.
+		collector.NewIdleGate(gpus, func(g []discovery.GPU) collector.Source { return collector.NewI915Sysfs(g) }),
+		collector.NewIdleGate(gpus, func(g []discovery.GPU) collector.Source { return collector.NewXeSysfs(g) }),
+		collector.NewIdleGate(gpus, func(g []discovery.GPU) collector.Source { return collector.NewHwmon(g) }),
+		collector.NewIdleGate(gpus, func(g []discovery.GPU) collector.Source { return collector.NewPCIe(g) }),
+		collector.NewIdleGate(gpus, func(g []discovery.GPU) collector.Source {
+			mem := collector.NewMemory(g)
+			mem.DevRoot = cfg.DevRoot
+			return mem
+		}),
+		collector.NewIdleGate(gpus, func(g []discovery.GPU) collector.Source { return collector.NewDebugfs(g, cfg.DebugfsDir) }),
 		collector.NewEngines(gpus),
 		collector.NewLevelZero(log),
 	}
 	if cfg.EnableFdinfo {
-		sources = append(sources, collector.NewFdinfo(cfg.ProcRoot, cfg.FdinfoTopN))
+		fd := collector.NewFdinfo(cfg.ProcRoot, cfg.FdinfoTopN)
+		fd.Rescan = cfg.FdinfoRescan
+		fd.ContainersOnly = cfg.FdinfoContainersOnly
+		fd.DrmClients = cfg.FdinfoDrmClients
+		sources = append(sources, fd)
 	}
 	var pmu *collector.PMU
 	if cfg.EnablePMU {
