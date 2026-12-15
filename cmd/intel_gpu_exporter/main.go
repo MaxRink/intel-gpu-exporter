@@ -73,10 +73,11 @@ func main() {
 
 	sources := []collector.Source{
 		collector.NewInfo(gpus),
-		collector.NewI915Sysfs(gpus),
-		collector.NewXeSysfs(gpus),
-		collector.NewHwmon(gpus),
-		collector.NewPCIe(gpus),
+		// Reads in these sources resume a runtime-suspended GPU; gate them.
+		collector.NewIdleGate(gpus, func(g []discovery.GPU) collector.Source { return collector.NewI915Sysfs(g) }),
+		collector.NewIdleGate(gpus, func(g []discovery.GPU) collector.Source { return collector.NewXeSysfs(g) }),
+		collector.NewIdleGate(gpus, func(g []discovery.GPU) collector.Source { return collector.NewHwmon(g) }),
+		collector.NewIdleGate(gpus, func(g []discovery.GPU) collector.Source { return collector.NewPCIe(g) }),
 		collector.NewMemory(gpus),
 		collector.NewEngines(gpus),
 		collector.NewLevelZero(log),
