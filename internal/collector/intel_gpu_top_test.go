@@ -348,6 +348,20 @@ func TestIntelGPUTopConsumeToleratesMalformedAndUnseparatedSamples(t *testing.T)
 	}
 }
 
+func TestIntelGPUTopConsumeIgnoresObjectsInStringsBetweenSamples(t *testing.T) {
+	c := newTestGPUTop(t, "intel_gpu_top")
+	c.consume(strings.NewReader(`[{"rc6":{"value":97.25}},"junk,{}","escaped quote: \",{}"]`))
+	assertSamplesContainRC6 := func(want string) {
+		t.Helper()
+		if !slices.Contains(samples(t, c), `intel_gpu_gputop_rc6_ratio{source="intel_gpu_top"} `+want) {
+			t.Fatalf("latest = %+v, want rc6=%s", c.latest, want)
+		}
+	}
+	assertSamplesContainRC6("97.25")
+	c.consume(strings.NewReader(`["junk,{}",{"rc6":{"value":42}}]`))
+	assertSamplesContainRC6("42")
+}
+
 func TestIntelGPUTopConsumeRecoversFromUnbalancedInput(t *testing.T) {
 	t.Run("unclosed_string", func(t *testing.T) {
 		c := newTestGPUTop(t, "intel_gpu_top")
@@ -370,6 +384,17 @@ func TestIntelGPUTopConsumeRecoversFromUnbalancedInput(t *testing.T) {
 		c.consume(strings.NewReader(sb.String()))
 		if c.latest == nil || c.latest.RC6.Value != 99 {
 			t.Fatalf("latest = %+v, want rc6=99 after bounded reset", c.latest)
+		}
+	})
+
+	t.Run("unclosed_array_with_commas", func(t *testing.T) {
+		c := newTestGPUTop(t, "intel_gpu_top")
+		const sample = "{\"rc6\":{\"value\":7}},\n"
+		stream := `{"broken":[` + strings.Repeat(sample, 2*maxGPUTopSampleBytes/len(sample)+1) +
+			`{"rc6":{"value":99}}`
+		c.consume(strings.NewReader(stream))
+		if c.latest == nil || c.latest.RC6.Value != 99 {
+			t.Fatalf("latest = %+v, want rc6=99 after unclosed array", c.latest)
 		}
 	})
 

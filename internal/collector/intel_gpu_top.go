@@ -175,6 +175,7 @@ func (c *IntelGPUTop) consume(r io.Reader) {
 	var stack []byte
 	var prev byte
 	depth, overflow := 0, 0
+	discardBytes := 0
 	discarding, inStr, esc := false, false, false
 
 	pushContainer := func(b byte) {
@@ -228,6 +229,7 @@ func (c *IntelGPUTop) consume(r io.Reader) {
 		stack = stack[:0]
 		depth, overflow = 0, 0
 		discarding, inStr, esc = false, false, false
+		discardBytes = 0
 	}
 	advance := func(b byte) {
 		switch {
@@ -272,9 +274,12 @@ func (c *IntelGPUTop) consume(r io.Reader) {
 			c.log.Warn("intel_gpu_top sample exceeded max size, resetting parser", "limit", maxGPUTopSampleBytes)
 			obj = nil
 			discarding = true
+			discardBytes = 0
 		}
 		if discarding {
-			if !inStr && b == '{' && !canNestObject(prev, inArray()) {
+			// A missing ']' can leave every later comma inside a stale array.
+			staleArray := discardBytes == maxGPUTopSampleBytes && prev == ','
+			if !inStr && b == '{' && (staleArray || !canNestObject(prev, inArray())) {
 				clearFraming()
 				obj = append(obj[:0], b)
 				pushContainer('{')
@@ -282,9 +287,16 @@ func (c *IntelGPUTop) consume(r io.Reader) {
 				continue
 			}
 			advance(b)
+			if discardBytes < maxGPUTopSampleBytes {
+				discardBytes++
+			}
 			continue
 		}
 		if depth == 0 {
+			if inStr || b == '"' {
+				advance(b)
+				continue
+			}
 			if b != '{' || !isSampleStartBoundary(prev) {
 				if !isJSONSpace(b) {
 					prev = b
@@ -296,6 +308,7 @@ func (c *IntelGPUTop) consume(r io.Reader) {
 			c.log.Warn("intel_gpu_top unterminated string, resetting parser")
 			obj = obj[:0]
 			discarding = true
+			discardBytes = 0
 			advance(b)
 			continue
 		}
