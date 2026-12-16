@@ -3,8 +3,11 @@ package collector
 import (
 	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"path/filepath"
 	"strconv"
+	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
@@ -24,12 +27,13 @@ func runtimeSuspended(g discovery.GPU) bool {
 type IdleGate struct {
 	Source
 	devices []idleDevice
-	slot    chan struct{}
 }
 
 type idleDevice struct {
 	gpu    discovery.GPU
 	source Source
+	poll   sync.Mutex
+	cache  sync.Mutex
 	last   map[idleSeries]prometheus.Metric
 }
 
@@ -53,7 +57,7 @@ func (d *idleDevice) remember(m prometheus.Metric) {
 }
 
 func NewIdleGate(gpus []discovery.GPU, newSource func([]discovery.GPU) Source) *IdleGate {
-	g := &IdleGate{Source: newSource(gpus), slot: make(chan struct{}, 1)}
+	g := &IdleGate{Source: newSource(gpus)}
 	for _, gpu := range gpus {
 		deviceGPUs := []discovery.GPU{gpu}
 		source := newSource(deviceGPUs)
@@ -65,54 +69,67 @@ func NewIdleGate(gpus []discovery.GPU, newSource func([]discovery.GPU) Source) *
 }
 
 func (g *IdleGate) Update(ctx context.Context, ch chan<- prometheus.Metric) error {
-	select {
-	case g.slot <- struct{}{}:
-		defer func() { <-g.slot }()
-	case <-ctx.Done():
-		return ctx.Err()
+	var wg sync.WaitGroup
+	errs := make([]error, len(g.devices))
+	for i := range g.devices {
+		wg.Go(func() { errs[i] = g.devices[i].update(ctx, ch) })
 	}
-	var errs []error
+	wg.Wait()
+	return errors.Join(append(errs, ctx.Err())...)
+}
+
+func (d *idleDevice) update(ctx context.Context, ch chan<- prometheus.Metric) error {
+	if ctx.Err() != nil {
+		return nil
+	}
 	emit := func(m prometheus.Metric) {
 		select {
 		case ch <- m:
 		case <-ctx.Done():
 		}
 	}
-	for i := range g.devices {
-		if ctx.Err() != nil {
-			break
-		}
-		device := &g.devices[i]
-		if runtimeSuspended(device.gpu) {
-			for _, m := range device.last {
-				emit(m)
-			}
-			continue
-		}
-		if ctx.Err() != nil {
-			break
-		}
-		tmp := make(chan prometheus.Metric)
-		done := make(chan []prometheus.Metric)
-		go func() {
-			var ms []prometheus.Metric
-			for m := range tmp {
-				ms = append(ms, m)
-			}
-			done <- ms
-		}()
-		err := device.source.Update(ctx, tmp)
-		close(tmp)
-		ms := <-done
-		for _, m := range ms {
-			if err == nil {
-				device.remember(m)
-			}
+	replay := func() {
+		d.cache.Lock()
+		last := maps.Clone(d.last)
+		d.cache.Unlock()
+		for _, m := range last {
 			emit(m)
 		}
-		if err != nil {
-			errs = append(errs, err)
-		}
 	}
-	return errors.Join(append(errs, ctx.Err())...)
+	if !d.poll.TryLock() {
+		replay()
+		return fmt.Errorf("%s: previous GPU poll still in progress", d.gpu.Card)
+	}
+	defer d.poll.Unlock()
+	if ctx.Err() != nil {
+		return nil
+	}
+	if runtimeSuspended(d.gpu) {
+		replay()
+		return nil
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	tmp := make(chan prometheus.Metric)
+	done := make(chan []prometheus.Metric)
+	go func() {
+		var ms []prometheus.Metric
+		for m := range tmp {
+			ms = append(ms, m)
+			emit(m)
+		}
+		done <- ms
+	}()
+	err := d.source.Update(ctx, tmp)
+	close(tmp)
+	ms := <-done
+	if err == nil && ctx.Err() == nil {
+		d.cache.Lock()
+		for _, m := range ms {
+			d.remember(m)
+		}
+		d.cache.Unlock()
+	}
+	return err
 }
