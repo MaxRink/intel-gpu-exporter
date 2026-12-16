@@ -230,11 +230,6 @@ func topNByActivity(procs map[procKey]*procData, n int) []procKey {
 	return keys[:n]
 }
 
-// skipFdTarget reports whether a /proc/<pid>/fd/<n> readlink target is a
-// procfs pseudo-fd (such as socket:[...], pipe:[...], or anon_inode:[...])
-// that cannot be a DRM device node. All absolute paths fail open so custom DRM
-// node names are never hidden, and using readlink avoids stat(2)/vfs_getattr()
-// on unrelated filesystems.
 func skipFdTarget(target string) bool {
 	return target != "" && !strings.HasPrefix(target, "/")
 }
