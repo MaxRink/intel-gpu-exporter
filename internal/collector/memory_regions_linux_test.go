@@ -28,7 +28,7 @@ func TestQueryI915MemRegionsVerifiesOpenedDevice(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFiles(t, dir, map[string]string{
-		"dev": fmt.Sprintf("%d:%d\n", unix.Major(uint64(st.Rdev)), unix.Minor(uint64(st.Rdev))),
+		"dev": fmt.Sprintf("%d:%d\n", unix.Major(st.Rdev), unix.Minor(st.Rdev)),
 	})
 	if _, err := queryI915MemRegions(t.Context(), node, dev); !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("matching node without a DRM ioctl: got %v, want unsupported", err)

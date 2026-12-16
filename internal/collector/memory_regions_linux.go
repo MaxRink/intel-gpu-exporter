@@ -61,7 +61,7 @@ func queryI915MemRegions(ctx context.Context, node, devNumberPath string) ([]mem
 	if st.Mode&unix.S_IFMT != unix.S_IFCHR {
 		return nil, fmt.Errorf("not a character device")
 	}
-	actual := fmt.Sprintf("%d:%d", unix.Major(uint64(st.Rdev)), unix.Minor(uint64(st.Rdev)))
+	actual := fmt.Sprintf("%d:%d", unix.Major(st.Rdev), unix.Minor(st.Rdev))
 	if actual != expected {
 		return nil, fmt.Errorf("device number %s does not match sysfs %s", actual, expected)
 	}

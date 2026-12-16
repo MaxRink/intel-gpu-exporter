@@ -139,7 +139,7 @@ func TestMemoryUpdateReportsUnexpectedQueryFailuresWithoutDroppingSysfs(t *testi
 		c.queryRegions = func(context.Context, string, string) ([]memRegion, error) { return nil, queryErr }
 		ch := make(chan prometheus.Metric, 4)
 		err := c.Update(t.Context(), ch)
-		if queryErr == errors.ErrUnsupported {
+		if errors.Is(queryErr, errors.ErrUnsupported) {
 			if err != nil {
 				t.Fatalf("unsupported query returned %v", err)
 			}
