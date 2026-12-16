@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"os/exec"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -154,35 +155,83 @@ func (c *IntelGPUTop) Stop() {
 }
 
 func (c *IntelGPUTop) consume(r io.Reader) {
-
 	br := bufio.NewReader(r)
 	dec := json.NewDecoder(br)
-	if t, err := dec.Token(); err != nil {
-		c.log.Warn("intel_gpu_top read opening token", "err", err)
-		return
-	} else if d, ok := t.(json.Delim); !ok || d != '[' {
-		c.log.Warn("intel_gpu_top unexpected opening token", "token", t)
-		return
+	array := false
+	for {
+		b, err := br.Peek(1)
+		if err != nil {
+			return
+		}
+		if strings.ContainsRune(" \t\r\n", rune(b[0])) {
+			_, _ = br.ReadByte()
+			continue
+		}
+		if b[0] == '[' {
+			if _, err := dec.Token(); err != nil {
+				return
+			}
+			array = true
+		}
+		break
 	}
-	for dec.More() {
+	recovered := false
+	for {
+		if array && !dec.More() {
+			return
+		}
 		var s gpuTopSample
 		if err := dec.Decode(&s); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				return
 			}
-			var syntaxErr *json.SyntaxError
-			if errors.As(err, &syntaxErr) {
-				c.log.Warn("intel_gpu_top stream ended", "err", err)
+			c.log.Warn("intel_gpu_top decode", "err", err)
+			var typeErr *json.UnmarshalTypeError
+			if errors.As(err, &typeErr) {
+				recovered = false
+				continue
+			}
+			var ok bool
+			dec, br, ok = nextGPUTopDecoder(dec, br, array, recovered)
+			if !ok {
 				return
 			}
-			c.log.Warn("intel_gpu_top decode", "err", err)
-			time.Sleep(500 * time.Millisecond)
+			recovered = true
 			continue
 		}
+		recovered = false
 		c.mu.Lock()
 		c.latest = &s
 		c.mu.Unlock()
 		c.last.Store(time.Now().UnixNano())
+	}
+}
+
+func nextGPUTopDecoder(dec *json.Decoder, br *bufio.Reader, array, skipFirst bool) (*json.Decoder, *bufio.Reader, bool) {
+	br = bufio.NewReader(io.MultiReader(dec.Buffered(), br))
+	if skipFirst {
+		if _, err := br.ReadString('\n'); err != nil {
+			return nil, nil, false
+		}
+	}
+	for {
+		line, err := br.ReadString('\n')
+		candidate := strings.TrimPrefix(line, ",")
+		if strings.HasPrefix(candidate, "{") {
+			if array {
+				candidate = "[" + candidate
+			}
+			br = bufio.NewReader(io.MultiReader(strings.NewReader(candidate), br))
+			dec = json.NewDecoder(br)
+			if array {
+				_, err = dec.Token()
+				return dec, br, err == nil
+			}
+			return dec, br, true
+		}
+		if err != nil {
+			return nil, nil, false
+		}
 	}
 }
 

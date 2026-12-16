@@ -112,11 +112,10 @@ func TestIntelGPUTopConsumeTerminatedArray(t *testing.T) {
 	}
 }
 
-func TestIntelGPUTopConsumeRejectsNonArray(t *testing.T) {
+func TestIntelGPUTopConsumeRejectsNonJSON(t *testing.T) {
 	for name, input := range map[string]string{
-		"object": `{"frequency":{"actual":1}}`,
-		"empty":  ``,
-		"junk":   `not json at all`,
+		"empty": ``,
+		"junk":  `not json at all`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := newTestGPUTop(t, "intel_gpu_top")
@@ -336,4 +335,63 @@ func TestIntelGPUTopAvailable(t *testing.T) {
 
 func TestIntelGPUTopStopWithoutStart(t *testing.T) {
 	newTestGPUTop(t, "intel_gpu_top").Stop()
+}
+
+func TestIntelGPUTopConsumeToleratesMalformedAndUnseparatedSamples(t *testing.T) {
+	c := newTestGPUTop(t, "intel_gpu_top")
+	stream := "[\n{\"rc6\":{\"value\":1}}\n{\"rc6\":{\"value\":oops}},\n{\"engines\":{\"a}\\\"{\":{\"busy\":2}},\"rc6\":{\"value\":3}}\n"
+	c.consume(strings.NewReader(stream))
+	if c.latest == nil || c.latest.RC6.Value != 3 || c.latest.Engines["a}\"{"].Busy != 2 {
+		t.Fatalf("latest = %+v, want the third sample despite the malformed second one", c.latest)
+	}
+}
+
+func TestIntelGPUTopConsumeIgnoresObjectsInStringsBetweenSamples(t *testing.T) {
+	c := newTestGPUTop(t, "intel_gpu_top")
+	c.consume(strings.NewReader(`[{"rc6":{"value":97.25}},"junk,{}","escaped quote: \",{}"]`))
+	assertSamplesContainRC6 := func(want string) {
+		t.Helper()
+		if !slices.Contains(samples(t, c), `intel_gpu_gputop_rc6_ratio{source="intel_gpu_top"} `+want) {
+			t.Fatalf("latest = %+v, want rc6=%s", c.latest, want)
+		}
+	}
+	assertSamplesContainRC6("97.25")
+	c.consume(strings.NewReader(`["junk,{}",{"rc6":{"value":42}}]`))
+	assertSamplesContainRC6("42")
+}
+
+func TestIntelGPUTopConsumeRecoversFromUnbalancedInput(t *testing.T) {
+	t.Run("unclosed_string", func(t *testing.T) {
+		c := newTestGPUTop(t, "intel_gpu_top")
+		stream := "{\"rc6\":{\"value\":\"unterminated}\n{\"rc6\":{\"value\":42}}\n"
+		c.consume(strings.NewReader(stream))
+		if c.latest == nil || c.latest.RC6.Value != 42 {
+			t.Fatalf("latest = %+v, want rc6=42 after unterminated string", c.latest)
+		}
+	})
+
+	t.Run("nested_tail", func(t *testing.T) {
+		c := newTestGPUTop(t, "intel_gpu_top")
+		c.consume(strings.NewReader("{\"rc6\":{\"value\":97.25}}\n"))
+		lastBefore := c.last.Load()
+
+		rejected := "{\"period\":{\"unit\":\"ms\n},\"rc6\":{\"value\":12.5}}\n"
+		c.consume(strings.NewReader(rejected))
+		if c.latest == nil || c.latest.RC6.Value != 97.25 || c.last.Load() != lastBefore {
+			t.Fatalf("malformed nested tail changed cached sample: latest=%+v last=%d", c.latest, c.last.Load())
+		}
+
+		c.consume(strings.NewReader(rejected + "{\"rc6\":{\"value\":42}}\n"))
+		if c.latest == nil || c.latest.RC6.Value != 42 {
+			t.Fatalf("latest = %+v, want rc6=42 from following sample", c.latest)
+		}
+	})
+
+	t.Run("invalid_sample", func(t *testing.T) {
+		c := newTestGPUTop(t, "intel_gpu_top")
+		c.consume(strings.NewReader("[\n{\"rc6\":{\"value\":oops}},\n{\"rc6\":{\"value\":99}}\n"))
+		if c.latest == nil || c.latest.RC6.Value != 99 {
+			t.Fatalf("latest = %+v, want rc6=99 after invalid sample", c.latest)
+		}
+	})
 }
