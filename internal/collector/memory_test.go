@@ -158,6 +158,23 @@ func TestMemoryUpdateReportsUnexpectedQueryFailuresWithoutDroppingSysfs(t *testi
 	}
 }
 
+func TestMemoryUpdateDoesNotOpenSuspendedGPU(t *testing.T) {
+	for _, status := range []string{"suspended", "suspending"} {
+		t.Run(status, func(t *testing.T) {
+			g := i915GPU(t, map[string]string{"lmem_total_bytes": "1024\n"}, map[string]string{
+				"drm/renderD128/dev":   "226:128\n",
+				"power/runtime_status": status + "\n",
+			})
+			c := NewMemory([]discovery.GPU{g})
+			c.queryRegions = func(context.Context, string, string) ([]memRegion, error) {
+				t.Fatal("collector attempted to open a sleeping GPU")
+				return nil, nil
+			}
+			assertSamples(t, c, []string{`intel_gpu_memory_lmem_total_bytes{` + i915Labels + `} 1024`})
+		})
+	}
+}
+
 func TestMemoryUpdateLimitsQueriesPerGPUAndStopsOnCancellation(t *testing.T) {
 	g1 := i915GPU(t, nil, map[string]string{"drm/renderD128/dev": "226:128\n"})
 	g2 := i915GPU(t, nil, map[string]string{"drm/renderD129/dev": "226:129\n"})

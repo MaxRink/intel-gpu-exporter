@@ -18,11 +18,10 @@ type i915QueryItem struct {
 	DataPtr uint64
 }
 
-// i915 memory region as reported by DRM_IOCTL_I915_QUERY / DRM_I915_QUERY_MEMORY_REGIONS.
 type memRegion struct {
 	Class, Instance uint16
-	Probed          uint64 // total bytes
-	Unallocated     uint64 // device-local free bytes; may equal Probed on older kernels or without CAP_PERFMON or CAP_SYS_ADMIN
+	Probed          uint64
+	Unallocated     uint64
 }
 
 func (r memRegion) name() string {
@@ -43,7 +42,6 @@ const (
 	maxI915QueryBytes        = i915QueryHeaderSize + 256*i915MemoryRegionInfoSize
 )
 
-// parseI915MemRegions decodes a drm_i915_query_memory_regions buffer (little endian).
 func parseI915MemRegions(b []byte) ([]memRegion, error) {
 	if len(b) < i915QueryHeaderSize {
 		return nil, errors.New("short memory regions buffer")
@@ -90,7 +88,6 @@ func queryI915MemRegionsWith(ioctl func(*i915QueryItem) error) ([]memRegion, err
 	return parseI915MemRegions(buf[:item.Length])
 }
 
-// renderNode returns the render node and its sysfs device-number path.
 func renderNode(devRoot, devicePath string) (node, devNumberPath string, err error) {
 	dir := filepath.Join(devicePath, "drm")
 	entries, err := os.ReadDir(dir)

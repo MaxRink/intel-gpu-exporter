@@ -41,8 +41,6 @@ func i915QueryIoctl(fd int, item *i915QueryItem) error {
 	return nil
 }
 
-// queryI915MemRegions opens a DRM node and asks i915 for its memory regions.
-// Render nodes allow this ioctl; no DRM master is needed.
 func queryI915MemRegions(ctx context.Context, node, devNumberPath string) ([]memRegion, error) {
 	expected, err := sysutil.ReadString(devNumberPath)
 	if err != nil {
