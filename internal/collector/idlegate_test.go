@@ -183,6 +183,28 @@ func TestIdleGateReplaysWhileSuspended(t *testing.T) {
 	assertSamples(t, gate, []string{`intel_gpu_test_calls 2`})
 }
 
+func TestIdleGateZerosActualFrequencyAndPowerWhileSuspended(t *testing.T) {
+	gpu := i915GPU(t, nil, map[string]string{"power/runtime_status": "active\n"})
+	frequency := prometheus.NewDesc("intel_gpu_i915_frequency_actual_mhz", "test", nil, nil)
+	power := prometheus.NewDesc("intel_gpu_gputop_power_watts", "test", []string{"rail"}, nil)
+	source := &idleTestSource{update: func(_ context.Context, ch chan<- prometheus.Metric) error {
+		ch <- prometheus.MustNewConstMetric(frequency, prometheus.GaugeValue, 1200)
+		ch <- prometheus.MustNewConstMetric(power, prometheus.GaugeValue, 4.5, "GPU")
+		return nil
+	}}
+	gate := NewIdleGate([]discovery.GPU{gpu}, func([]discovery.GPU) Source { return source })
+
+	assertSamples(t, gate, []string{
+		`intel_gpu_i915_frequency_actual_mhz 1200`,
+		`intel_gpu_gputop_power_watts{rail="GPU"} 4.5`,
+	})
+	writeFiles(t, gpu.DevicePath, map[string]string{"power/runtime_status": "suspended\n"})
+	assertSamples(t, gate, []string{
+		`intel_gpu_i915_frequency_actual_mhz 0`,
+		`intel_gpu_gputop_power_watts{rail="GPU"} 0`,
+	})
+}
+
 func TestIdleGateDoesNotReadInitiallySuspendedGPU(t *testing.T) {
 	g := i915GPU(t, nil, map[string]string{"power/runtime_status": "suspended\n"})
 	src := &countingSource{desc: prometheus.NewDesc("intel_gpu_test_calls", "test", nil, nil)}
