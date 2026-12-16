@@ -120,6 +120,10 @@ func (c *Fdinfo) Update(ctx context.Context, ch chan<- prometheus.Metric) error 
 			continue
 		}
 		for _, fd := range fds {
+			if target, err := os.Readlink(filepath.Join(c.procRoot, pid, "fd", fd.Name())); err == nil &&
+				skipFdTarget(target) {
+				continue
+			}
 			data := parseFdinfo(filepath.Join(fdinfoDir, fd.Name()))
 			driver, ok := data["drm-driver"]
 			if !ok {
@@ -224,6 +228,10 @@ func topNByActivity(procs map[procKey]*procData, n int) []procKey {
 		return a.pci < b.pci
 	})
 	return keys[:n]
+}
+
+func skipFdTarget(target string) bool {
+	return target != "" && !strings.HasPrefix(target, "/")
 }
 
 func readComm(path string) string {
