@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"os/exec"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -152,181 +153,90 @@ func (c *IntelGPUTop) Stop() {
 	}
 }
 
-const (
-	maxGPUTopSampleBytes = 256 << 10
-	maxGPUTopStackDepth  = 1024
-)
-
-func isJSONSpace(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
-}
-
-func isSampleStartBoundary(prev byte) bool {
-	return prev == 0 || prev == '[' || prev == ',' || prev == '}' || prev == ']'
-}
-
-func canNestObject(prev byte, inArray bool) bool {
-	return prev == ':' || (inArray && (prev == '[' || prev == ','))
-}
-
 func (c *IntelGPUTop) consume(r io.Reader) {
 	br := bufio.NewReader(r)
-	var obj []byte
-	var stack []byte
-	var prev byte
-	depth, overflow := 0, 0
-	discardBytes := 0
-	discarding, inStr, esc := false, false, false
-
-	pushContainer := func(b byte) {
-		if b == '{' {
-			depth++
-		}
-		if len(stack) < maxGPUTopStackDepth {
-			stack = append(stack, b)
-		} else {
-			overflow++
-		}
-	}
-	popBrace := func() {
-		if depth == 0 {
-			return
-		}
-		depth--
-		if overflow > 0 {
-			overflow--
-		} else {
-			for len(stack) > 0 {
-				top := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				if top == '{' {
-					break
-				}
-			}
-		}
-		if depth == 0 {
-			stack = stack[:0]
-			overflow = 0
-			discarding = false
-		}
-	}
-	popBracket := func() {
-		if overflow > 0 {
-			overflow--
-			return
-		}
-		if len(stack) > 0 && stack[len(stack)-1] == '[' {
-			stack = stack[:len(stack)-1]
-		}
-	}
-	inArray := func() bool {
-		if overflow > 0 {
-			return true
-		}
-		return len(stack) > 0 && stack[len(stack)-1] == '['
-	}
-	clearFraming := func() {
-		stack = stack[:0]
-		depth, overflow = 0, 0
-		discarding, inStr, esc = false, false, false
-		discardBytes = 0
-	}
-	advance := func(b byte) {
-		switch {
-		case inStr && (b == '\n' || b == '\r'):
-			inStr, esc = false, false
-			prev = '"'
-		case esc:
-			esc = false
-		case inStr && b == '\\':
-			esc = true
-		case b == '"':
-			inStr = !inStr
-			if !inStr {
-				prev = '"'
-			}
-		case inStr:
-		case b == '{':
-			pushContainer('{')
-			prev = '{'
-		case b == '}':
-			popBrace()
-			prev = '}'
-		case b == '[':
-			pushContainer('[')
-			prev = '['
-		case b == ']':
-			popBracket()
-			prev = ']'
-		default:
-			if !isJSONSpace(b) {
-				prev = b
-			}
-		}
-	}
-
+	dec := json.NewDecoder(br)
+	array := false
 	for {
-		b, err := br.ReadByte()
+		b, err := br.Peek(1)
 		if err != nil {
 			return
 		}
-		if !discarding && depth > 0 && len(obj) >= maxGPUTopSampleBytes {
-			c.log.Warn("intel_gpu_top sample exceeded max size, resetting parser", "limit", maxGPUTopSampleBytes)
-			obj = nil
-			discarding = true
-			discardBytes = 0
-		}
-		if discarding {
-			// A missing ']' can leave every later comma inside a stale array.
-			staleArray := discardBytes == maxGPUTopSampleBytes && prev == ','
-			if !inStr && b == '{' && (staleArray || !canNestObject(prev, inArray())) {
-				clearFraming()
-				obj = append(obj[:0], b)
-				pushContainer('{')
-				prev = '{'
-				continue
-			}
-			advance(b)
-			if discardBytes < maxGPUTopSampleBytes {
-				discardBytes++
-			}
+		if strings.ContainsRune(" \t\r\n", rune(b[0])) {
+			_, _ = br.ReadByte()
 			continue
 		}
-		if depth == 0 {
-			if inStr || b == '"' {
-				advance(b)
-				continue
+		if b[0] == '[' {
+			if _, err := dec.Token(); err != nil {
+				return
 			}
-			if b != '{' || !isSampleStartBoundary(prev) {
-				if !isJSONSpace(b) {
-					prev = b
-				}
-				continue
-			}
+			array = true
 		}
-		if inStr && (b == '\n' || b == '\r') {
-			c.log.Warn("intel_gpu_top unterminated string, resetting parser")
-			obj = obj[:0]
-			discarding = true
-			discardBytes = 0
-			advance(b)
-			continue
-		}
-		obj = append(obj, b)
-		advance(b)
-		if depth > 0 {
-			continue
+		break
+	}
+	for {
+		if array && !dec.More() {
+			return
 		}
 		var s gpuTopSample
-		if err := json.Unmarshal(obj, &s); err != nil {
+		if err := dec.Decode(&s); err != nil {
+			if err == io.EOF {
+				return
+			}
 			c.log.Warn("intel_gpu_top decode", "err", err)
-		} else {
-			c.mu.Lock()
-			c.latest = &s
-			c.mu.Unlock()
-			c.last.Store(time.Now().UnixNano())
+			var ok bool
+			dec, br, ok = nextGPUTopDecoder(dec, br, array)
+			if !ok {
+				return
+			}
+			array = true
+			continue
 		}
-		obj = obj[:0]
+		c.mu.Lock()
+		c.latest = &s
+		c.mu.Unlock()
+		c.last.Store(time.Now().UnixNano())
+	}
+}
+
+func nextGPUTopDecoder(dec *json.Decoder, br *bufio.Reader, array bool) (*json.Decoder, *bufio.Reader, bool) {
+	br = bufio.NewReader(io.MultiReader(dec.Buffered(), br))
+	line, err := br.ReadString('\n')
+	if strings.HasPrefix(line, "{") {
+		if array {
+			br = bufio.NewReader(io.MultiReader(strings.NewReader("["), strings.NewReader(line+"\n"), br))
+		} else {
+			br = bufio.NewReader(io.MultiReader(strings.NewReader(line+"\n"), br))
+		}
+		dec = json.NewDecoder(br)
+		if array {
+			_, err = dec.Token()
+			return dec, br, err == nil
+		}
+		return dec, br, true
+	}
+	for {
+		line, err = br.ReadString('\n')
+		candidate := line
+		if array {
+			candidate = strings.TrimPrefix(candidate, ",")
+		}
+		if strings.HasPrefix(candidate, "{") {
+			if array {
+				br = bufio.NewReader(io.MultiReader(strings.NewReader("["), strings.NewReader(candidate+"\n"), br))
+			} else {
+				br = bufio.NewReader(io.MultiReader(strings.NewReader(candidate+"\n"), br))
+			}
+			dec = json.NewDecoder(br)
+			if array {
+				_, err = dec.Token()
+				return dec, br, err == nil
+			}
+			return dec, br, true
+		}
+		if err != nil {
+			return nil, nil, false
+		}
 	}
 }
 
