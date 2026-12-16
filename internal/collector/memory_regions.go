@@ -38,6 +38,7 @@ const (
 	drmI915QueryMemRegions   = 4
 	i915QueryHeaderSize      = 16 // num_regions + rsvd[3]
 	i915MemoryRegionInfoSize = 88 // class, instance, rsvd0, probed, unallocated, rsvd1[8]
+	maxI915QueryBytes        = i915QueryHeaderSize + 256*i915MemoryRegionInfoSize
 )
 
 // parseI915MemRegions decodes a drm_i915_query_memory_regions buffer (little endian).
@@ -69,7 +70,7 @@ func queryI915MemRegionsWith(ioctl func(*i915QueryItem) error) ([]memRegion, err
 	if err := ioctl(&item); err != nil {
 		return nil, err
 	}
-	if item.Length < i915QueryHeaderSize {
+	if item.Length < i915QueryHeaderSize || item.Length > maxI915QueryBytes {
 		return nil, fmt.Errorf("i915 memory regions query returned invalid length %d", item.Length)
 	}
 	buf := make([]byte, item.Length)
@@ -85,11 +86,14 @@ func queryI915MemRegionsWith(ioctl func(*i915QueryItem) error) ([]memRegion, err
 	return parseI915MemRegions(buf[:item.Length])
 }
 
-// renderNode returns /dev/dri/renderD* for a PCI device directory.
-func renderNode(devRoot, devicePath string) (string, error) {
-	m, _ := filepath.Glob(filepath.Join(devicePath, "drm", "renderD*"))
-	if len(m) == 0 {
-		return "", os.ErrNotExist
+// renderNode returns the render node and its sysfs device-number path.
+func renderNode(devRoot, devicePath string) (node, devNumberPath string, err error) {
+	m, err := filepath.Glob(filepath.Join(devicePath, "drm", "renderD*"))
+	if err != nil {
+		return "", "", err
 	}
-	return filepath.Join(devRoot, "dri", filepath.Base(m[0])), nil
+	if len(m) == 0 {
+		return "", "", os.ErrNotExist
+	}
+	return filepath.Join(devRoot, "dri", filepath.Base(m[0])), filepath.Join(m[0], "dev"), nil
 }

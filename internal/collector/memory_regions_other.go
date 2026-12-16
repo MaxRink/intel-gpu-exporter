@@ -2,6 +2,11 @@
 
 package collector
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
 
-func queryI915MemRegions(string) ([]memRegion, error) { return nil, errors.ErrUnsupported }
+func queryI915MemRegions(context.Context, string, string) ([]memRegion, error) {
+	return nil, errors.ErrUnsupported
+}
