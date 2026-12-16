@@ -47,7 +47,7 @@ func NewMemory(gpus []discovery.GPU) *Memory {
 		),
 		regionFree: prometheus.NewDesc(
 			prometheus.BuildFQName(Namespace, "memory", "region_free_bytes"),
-			"i915 memory region unallocated_size; only accurate with CAP_PERFMON, otherwise equal to the size.",
+			"Unallocated bytes in an i915 device-local memory region. May equal the total on older kernels or without CAP_PERFMON or CAP_SYS_ADMIN.",
 			append(CommonLabels(), "region"), nil,
 		),
 		lmemTotal: prometheus.NewDesc(
@@ -86,8 +86,13 @@ func (c *Memory) Update(ctx context.Context, ch chan<- prometheus.Metric) error 
 					append(base, itoa(tile.Index))...)
 			}
 		}
+	}
+	for _, g := range c.gpus {
+		if ctx.Err() != nil {
+			break
+		}
 		if g.Driver == discovery.DriverI915 {
-			if err := c.emitI915Regions(ctx, g, base, ch); err != nil {
+			if err := c.emitI915Regions(ctx, g, LabelValues(g), ch); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -124,7 +129,9 @@ func (c *Memory) emitI915Regions(ctx context.Context, g discovery.GPU, base []st
 	for _, r := range regions {
 		lv := append(append([]string{}, base...), r.name())
 		ch <- prometheus.MustNewConstMetric(c.regionTotal, prometheus.GaugeValue, float64(r.Probed), lv...)
-		ch <- prometheus.MustNewConstMetric(c.regionFree, prometheus.GaugeValue, float64(r.Unallocated), lv...)
+		if r.Class == i915MemoryClassDevice {
+			ch <- prometheus.MustNewConstMetric(c.regionFree, prometheus.GaugeValue, float64(r.Unallocated), lv...)
+		}
 	}
 	return nil
 }

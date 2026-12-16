@@ -21,6 +21,9 @@ type i915Query struct {
 }
 
 func i915QueryIoctl(fd int, item *i915QueryItem) error {
+	var pin runtime.Pinner
+	pin.Pin(item)
+	defer pin.Unpin()
 	q := i915Query{NumItems: 1, ItemsPtr: uint64(uintptr(unsafe.Pointer(item)))}
 	var errno unix.Errno
 	for {
@@ -29,7 +32,6 @@ func i915QueryIoctl(fd int, item *i915QueryItem) error {
 			break
 		}
 	}
-	runtime.KeepAlive(item)
 	if errno != 0 {
 		return errno
 	}
@@ -50,6 +52,9 @@ func queryI915MemRegions(ctx context.Context, node, devNumberPath string) ([]mem
 		return nil, err
 	}
 	fd, err := unix.Open(node, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return nil, errors.ErrUnsupported
+	}
 	if err != nil {
 		return nil, err
 	}

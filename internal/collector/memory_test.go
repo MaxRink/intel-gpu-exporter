@@ -116,18 +116,24 @@ func TestQueryI915MemRegionsWithRejectsInvalidLength(t *testing.T) {
 }
 
 func TestMemoryUpdateI915Regions(t *testing.T) {
-	g := i915GPU(t, nil, map[string]string{"drm/renderD128/dev": "226:128\n"})
+	g := i915GPU(t, nil, nil)
+	g.DevicePath += "["
+	writeFiles(t, g.DevicePath, map[string]string{"drm/renderD128/dev": "226:128\n"})
 	c := NewMemory([]discovery.GPU{g})
 	c.DevRoot = "/fake"
 	c.queryRegions = func(_ context.Context, node, devNumberPath string) ([]memRegion, error) {
 		if node != "/fake/dri/renderD128" || !strings.HasSuffix(devNumberPath, "/drm/renderD128/dev") {
 			t.Errorf("unexpected render node mapping: %q, %q", node, devNumberPath)
 		}
-		return []memRegion{{Class: 1, Probed: 6 << 30, Unallocated: 4 << 30}}, nil
+		return []memRegion{
+			{Class: 1, Probed: 6 << 30, Unallocated: 4 << 30},
+			{Class: 0, Probed: 8 << 30, Unallocated: 8 << 30},
+		}, nil
 	}
 	assertSamples(t, c, []string{
 		`intel_gpu_memory_region_free_bytes{` + i915Labels + `,region="local0"} 4.294967296e+09`,
 		`intel_gpu_memory_region_total_bytes{` + i915Labels + `,region="local0"} 6.442450944e+09`,
+		`intel_gpu_memory_region_total_bytes{` + i915Labels + `,region="system0"} 8.589934592e+09`,
 	})
 }
 
@@ -155,7 +161,8 @@ func TestMemoryUpdateReportsUnexpectedQueryFailuresWithoutDroppingSysfs(t *testi
 func TestMemoryUpdateLimitsQueriesPerGPUAndStopsOnCancellation(t *testing.T) {
 	g1 := i915GPU(t, nil, map[string]string{"drm/renderD128/dev": "226:128\n"})
 	g2 := i915GPU(t, nil, map[string]string{"drm/renderD129/dev": "226:129\n"})
-	c := NewMemory([]discovery.GPU{g1, g2})
+	xe := xeGPU(t, 1, 1, nil, map[string]string{"tile0/physical_vram_size_bytes": "1024\n"})
+	c := NewMemory([]discovery.GPU{g1, g2, xe})
 	started, release := make(chan struct{}), make(chan struct{})
 	firstNode := "/dev/dri/renderD128"
 	ctx, cancel := context.WithCancel(t.Context())
@@ -180,6 +187,9 @@ func TestMemoryUpdateLimitsQueriesPerGPUAndStopsOnCancellation(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- c.Update(ctx, ch) }()
 	<-started
+	if len(ch) != 1 {
+		t.Errorf("expected the Xe sysfs metric before the first ioctl, got %d", len(ch))
+	}
 	err := c.Update(t.Context(), ch)
 	if err == nil || !strings.Contains(err.Error(), firstNode) {
 		t.Errorf("second scrape should report the busy GPU, got %v", err)
