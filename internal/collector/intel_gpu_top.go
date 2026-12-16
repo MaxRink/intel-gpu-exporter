@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -174,24 +175,31 @@ func (c *IntelGPUTop) consume(r io.Reader) {
 		}
 		break
 	}
+	recovered := false
 	for {
 		if array && !dec.More() {
 			return
 		}
 		var s gpuTopSample
 		if err := dec.Decode(&s); err != nil {
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				return
 			}
 			c.log.Warn("intel_gpu_top decode", "err", err)
+			var typeErr *json.UnmarshalTypeError
+			if errors.As(err, &typeErr) {
+				recovered = false
+				continue
+			}
 			var ok bool
-			dec, br, ok = nextGPUTopDecoder(dec, br, array)
+			dec, br, ok = nextGPUTopDecoder(dec, br, array, recovered)
 			if !ok {
 				return
 			}
-			array = true
+			recovered = true
 			continue
 		}
+		recovered = false
 		c.mu.Lock()
 		c.latest = &s
 		c.mu.Unlock()
@@ -199,34 +207,21 @@ func (c *IntelGPUTop) consume(r io.Reader) {
 	}
 }
 
-func nextGPUTopDecoder(dec *json.Decoder, br *bufio.Reader, array bool) (*json.Decoder, *bufio.Reader, bool) {
+func nextGPUTopDecoder(dec *json.Decoder, br *bufio.Reader, array, skipFirst bool) (*json.Decoder, *bufio.Reader, bool) {
 	br = bufio.NewReader(io.MultiReader(dec.Buffered(), br))
-	line, err := br.ReadString('\n')
-	if strings.HasPrefix(line, "{") {
-		if array {
-			br = bufio.NewReader(io.MultiReader(strings.NewReader("["), strings.NewReader(line+"\n"), br))
-		} else {
-			br = bufio.NewReader(io.MultiReader(strings.NewReader(line+"\n"), br))
+	if skipFirst {
+		if _, err := br.ReadString('\n'); err != nil {
+			return nil, nil, false
 		}
-		dec = json.NewDecoder(br)
-		if array {
-			_, err = dec.Token()
-			return dec, br, err == nil
-		}
-		return dec, br, true
 	}
 	for {
-		line, err = br.ReadString('\n')
-		candidate := line
-		if array {
-			candidate = strings.TrimPrefix(candidate, ",")
-		}
+		line, err := br.ReadString('\n')
+		candidate := strings.TrimPrefix(line, ",")
 		if strings.HasPrefix(candidate, "{") {
 			if array {
-				br = bufio.NewReader(io.MultiReader(strings.NewReader("["), strings.NewReader(candidate+"\n"), br))
-			} else {
-				br = bufio.NewReader(io.MultiReader(strings.NewReader(candidate+"\n"), br))
+				candidate = "[" + candidate
 			}
+			br = bufio.NewReader(io.MultiReader(strings.NewReader(candidate), br))
 			dec = json.NewDecoder(br)
 			if array {
 				_, err = dec.Token()
