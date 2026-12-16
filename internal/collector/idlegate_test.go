@@ -25,12 +25,11 @@ func (s *idleTestSource) Update(ctx context.Context, ch chan<- prometheus.Metric
 
 func TestIdleGateCanceledScrapesDoNotPoll(t *testing.T) {
 	first := i915GPU(t, nil, map[string]string{"power/runtime_status": "active\n"})
-	second := i915GPU(t, nil, map[string]string{"power/runtime_status": "active\n"})
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		queuedCtx, cancelQueued := context.WithCancel(t.Context())
 		release, entered := make(chan struct{}), make(chan string, 8)
-		gate := NewIdleGate([]discovery.GPU{first, second}, func(devices []discovery.GPU) Source {
+		gate := NewIdleGate([]discovery.GPU{first}, func(devices []discovery.GPU) Source {
 			return &idleTestSource{update: func(context.Context, chan<- prometheus.Metric) error {
 				path := devices[0].DevicePath
 				entered <- path
@@ -46,8 +45,8 @@ func TestIdleGateCanceledScrapesDoNotPoll(t *testing.T) {
 		if got := <-entered; got != first.DevicePath {
 			t.Errorf("first collection polled %s", got)
 		}
-		go func() { queued <- gate.Update(queuedCtx, ch) }()
 		cancelQueued()
+		go func() { queued <- gate.Update(queuedCtx, ch) }()
 		synctest.Wait()
 		select {
 		case err := <-queued:
@@ -65,6 +64,56 @@ func TestIdleGateCanceledScrapesDoNotPoll(t *testing.T) {
 		synctest.Wait()
 		if len(entered) != 0 {
 			t.Errorf("%d device polls took place after cancellation", len(entered))
+		}
+	})
+}
+
+func TestIdleGateStreamsBeforeStallAndReplaysSuspendedPeer(t *testing.T) {
+	first := i915GPU(t, nil, map[string]string{"power/runtime_status": "active\n"})
+	second := i915GPU(t, nil, map[string]string{"power/runtime_status": "active\n"})
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		release, stalled := make(chan struct{}), make(chan struct{})
+		defer close(release)
+		defer cancel()
+		desc := prometheus.NewDesc("intel_gpu_test_reads", "test", nil, nil)
+		gate := NewIdleGate([]discovery.GPU{first, second}, func(gpus []discovery.GPU) Source {
+			return &idleTestSource{update: func(pollCtx context.Context, ch chan<- prometheus.Metric) error {
+				if gpus[0].DevicePath == second.DevicePath {
+					ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, 2)
+				} else if pollCtx == ctx {
+					ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, 1)
+					close(stalled)
+					<-release
+				} else if pollCtx != t.Context() {
+					t.Error("overlapping hardware poll")
+				}
+				return nil
+			}}
+		})
+		initial := make(chan prometheus.Metric, 2)
+		if err := gate.Update(t.Context(), initial); err != nil {
+			t.Fatal(err)
+		}
+		writeFiles(t, second.DevicePath, map[string]string{"power/runtime_status": "suspended\n"})
+		partial := make(chan prometheus.Metric, 2)
+		go func() { _ = gate.Update(ctx, partial) }()
+		<-stalled
+		synctest.Wait()
+		if len(partial) != 2 {
+			t.Errorf("scrape did not stream both metrics before the stall; got %d", len(partial))
+		}
+		cancel()
+		next, done := make(chan prometheus.Metric, 2), make(chan error, 1)
+		go func() { done <- gate.Update(context.WithoutCancel(t.Context()), next) }()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if err == nil || len(next) != 1 {
+				t.Errorf("later scrape: err=%v, metrics=%d; want busy error and one cached metric", err, len(next))
+			}
+		default:
+			t.Error("later scrape waited for a stalled GPU")
 		}
 	})
 }
