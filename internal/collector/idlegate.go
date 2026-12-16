@@ -7,6 +7,7 @@ import (
 	"maps"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -18,12 +19,11 @@ import (
 
 // runtimeSuspended reports whether the GPU's PCI device is runtime-suspended
 // or actively suspending. Reading power/runtime_status never resumes the device.
-func runtimeSuspended(g discovery.GPU) bool {
+func runtimeSuspended(g discovery.GPU) (bool, bool) {
 	s, err := sysutil.ReadString(filepath.Join(g.DevicePath, "power", "runtime_status"))
-	return err == nil && (s == "suspended" || s == "suspending")
+	return err == nil && (s == "suspended" || s == "suspending"), err == nil
 }
 
-// IdleGate replays cached samples per runtime-suspended GPU.
 type IdleGate struct {
 	Source
 	devices []idleDevice
@@ -42,13 +42,30 @@ type idleSeries struct {
 	labels string
 }
 
+type zeroMetric struct {
+	prometheus.Metric
+}
+
+func (m zeroMetric) Write(out *dto.Metric) error {
+	if err := m.Metric.Write(out); err != nil {
+		return err
+	}
+	zero := 0.0
+	out.Gauge.Value = &zero
+	return nil
+}
+
+func zeroWhenSuspended(m prometheus.Metric) bool {
+	name := m.Desc().String()
+	return strings.Contains(name, "_frequency_actual_mhz") || strings.Contains(name, "_power_watts")
+}
+
 func (d *idleDevice) remember(m prometheus.Metric) {
 	var metric dto.Metric
 	if m.Write(&metric) != nil {
 		return
 	}
 	var labels []byte
-	// The wrapped collectors reuse descriptors and emit sorted ConstMetric labels.
 	for _, l := range metric.GetLabel() {
 		labels = strconv.AppendQuote(labels, l.GetName())
 		labels = strconv.AppendQuote(labels, l.GetValue())
@@ -88,24 +105,27 @@ func (d *idleDevice) update(ctx context.Context, ch chan<- prometheus.Metric) er
 		case <-ctx.Done():
 		}
 	}
-	replay := func() {
+	replay := func(zero bool) {
 		d.cache.Lock()
 		last := maps.Clone(d.last)
 		d.cache.Unlock()
 		for _, m := range last {
+			if zero && zeroWhenSuspended(m) {
+				m = zeroMetric{m}
+			}
 			emit(m)
 		}
 	}
 	if !d.poll.TryLock() {
-		replay()
+		replay(false)
 		return fmt.Errorf("%s: previous GPU poll still in progress", d.gpu.Card)
 	}
 	defer d.poll.Unlock()
 	if ctx.Err() != nil {
 		return nil
 	}
-	if runtimeSuspended(d.gpu) {
-		replay()
+	if suspended, _ := runtimeSuspended(d.gpu); suspended {
+		replay(true)
 		return nil
 	}
 	if ctx.Err() != nil {

@@ -24,7 +24,7 @@ func NewInfo(gpus []discovery.GPU) *Info {
 		gpus: gpus,
 		suspended: prometheus.NewDesc(
 			prometheus.BuildFQName(Namespace, "", "runtime_suspended"),
-			"1 while the GPU is runtime-suspended (power/runtime_status); wake-inducing sources replay their last samples meanwhile.",
+			"1 while the GPU is runtime-suspended or suspending (power/runtime_status); wake-inducing sources replay their last samples meanwhile.",
 			CommonLabels(), nil,
 		),
 		desc: prometheus.NewDesc(
@@ -70,9 +70,9 @@ func (c *Info) Update(ctx context.Context, ch chan<- prometheus.Metric) error {
 			subVendor, subDevice, revision,
 			numa, itoa(len(g.Tiles)), modalias,
 		)
-		if st, err := sysutil.ReadString(filepath.Join(g.DevicePath, "power", "runtime_status")); err == nil {
+		if suspended, ok := runtimeSuspended(g); ok {
 			v := 0.0
-			if st == "suspended" {
+			if suspended {
 				v = 1
 			}
 			ch <- prometheus.MustNewConstMetric(c.suspended, prometheus.GaugeValue, v, LabelValues(g)...)
