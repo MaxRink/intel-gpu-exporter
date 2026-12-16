@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
-	"sync"
+	"strconv"
 
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 
 	"github.com/xsaveopt/intel_gpu_exporter/internal/discovery"
 	"github.com/xsaveopt/intel_gpu_exporter/internal/sysutil"
@@ -23,38 +24,73 @@ func runtimeSuspended(g discovery.GPU) bool {
 type IdleGate struct {
 	Source
 	devices []idleDevice
-	mu      sync.Mutex
+	slot    chan struct{}
 }
 
 type idleDevice struct {
 	gpu    discovery.GPU
 	source Source
-	last   []prometheus.Metric
+	last   map[idleSeries]prometheus.Metric
+}
+
+type idleSeries struct {
+	desc   *prometheus.Desc
+	labels string
+}
+
+func (d *idleDevice) remember(m prometheus.Metric) {
+	var metric dto.Metric
+	if m.Write(&metric) != nil {
+		return
+	}
+	var labels []byte
+	// The wrapped collectors reuse descriptors and emit sorted ConstMetric labels.
+	for _, l := range metric.GetLabel() {
+		labels = strconv.AppendQuote(labels, l.GetName())
+		labels = strconv.AppendQuote(labels, l.GetValue())
+	}
+	d.last[idleSeries{m.Desc(), string(labels)}] = m
 }
 
 func NewIdleGate(gpus []discovery.GPU, newSource func([]discovery.GPU) Source) *IdleGate {
-	g := &IdleGate{Source: newSource(gpus)}
+	g := &IdleGate{Source: newSource(gpus), slot: make(chan struct{}, 1)}
 	for _, gpu := range gpus {
 		deviceGPUs := []discovery.GPU{gpu}
 		source := newSource(deviceGPUs)
 		if source.Available(deviceGPUs) {
-			g.devices = append(g.devices, idleDevice{gpu: gpu, source: source})
+			g.devices = append(g.devices, idleDevice{gpu: gpu, source: source, last: make(map[idleSeries]prometheus.Metric)})
 		}
 	}
 	return g
 }
 
 func (g *IdleGate) Update(ctx context.Context, ch chan<- prometheus.Metric) error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	select {
+	case g.slot <- struct{}{}:
+		defer func() { <-g.slot }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	var errs []error
+	emit := func(m prometheus.Metric) {
+		select {
+		case ch <- m:
+		case <-ctx.Done():
+		}
+	}
 	for i := range g.devices {
+		if ctx.Err() != nil {
+			break
+		}
 		device := &g.devices[i]
 		if runtimeSuspended(device.gpu) {
 			for _, m := range device.last {
-				ch <- m
+				emit(m)
 			}
 			continue
+		}
+		if ctx.Err() != nil {
+			break
 		}
 		tmp := make(chan prometheus.Metric)
 		done := make(chan []prometheus.Metric)
@@ -69,13 +105,14 @@ func (g *IdleGate) Update(ctx context.Context, ch chan<- prometheus.Metric) erro
 		close(tmp)
 		ms := <-done
 		for _, m := range ms {
-			ch <- m
+			if err == nil {
+				device.remember(m)
+			}
+			emit(m)
 		}
-		if err == nil {
-			device.last = ms
-		} else {
+		if err != nil {
 			errs = append(errs, err)
 		}
 	}
-	return errors.Join(errs...)
+	return errors.Join(append(errs, ctx.Err())...)
 }

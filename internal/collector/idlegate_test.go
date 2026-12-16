@@ -2,14 +2,92 @@ package collector
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/xsaveopt/intel_gpu_exporter/internal/discovery"
 )
+
+type idleTestSource struct {
+	update func(context.Context, chan<- prometheus.Metric) error
+}
+
+func (*idleTestSource) Name() string                   { return "test" }
+func (*idleTestSource) Available([]discovery.GPU) bool { return true }
+func (s *idleTestSource) Update(ctx context.Context, ch chan<- prometheus.Metric) error {
+	return s.update(ctx, ch)
+}
+
+func TestIdleGateCanceledScrapesDoNotPoll(t *testing.T) {
+	first := i915GPU(t, nil, map[string]string{"power/runtime_status": "active\n"})
+	second := i915GPU(t, nil, map[string]string{"power/runtime_status": "active\n"})
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		queuedCtx, cancelQueued := context.WithCancel(t.Context())
+		release, entered := make(chan struct{}), make(chan string, 8)
+		gate := NewIdleGate([]discovery.GPU{first, second}, func(devices []discovery.GPU) Source {
+			return &idleTestSource{update: func(context.Context, chan<- prometheus.Metric) error {
+				path := devices[0].DevicePath
+				entered <- path
+				if path == first.DevicePath {
+					<-release
+				}
+				return nil
+			}}
+		})
+		ch := make(chan prometheus.Metric)
+		active, queued := make(chan error, 1), make(chan error, 1)
+		go func() { active <- gate.Update(ctx, ch) }()
+		if got := <-entered; got != first.DevicePath {
+			t.Errorf("first collection polled %s", got)
+		}
+		go func() { queued <- gate.Update(queuedCtx, ch) }()
+		cancelQueued()
+		synctest.Wait()
+		select {
+		case err := <-queued:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("queued error = %v, want canceled", err)
+			}
+		default:
+			t.Error("canceled scrape is still waiting for the active read")
+		}
+		cancel()
+		close(release)
+		if err := <-active; !errors.Is(err, context.Canceled) {
+			t.Errorf("active error = %v, want canceled", err)
+		}
+		synctest.Wait()
+		if len(entered) != 0 {
+			t.Errorf("%d device polls took place after cancellation", len(entered))
+		}
+	})
+}
+
+func TestIdleGateKeepsLastSuccessfulPCIeSeries(t *testing.T) {
+	gpu := i915GPU(t, nil, map[string]string{
+		"power/runtime_status": "active\n",
+		"current_link_width":   "8\n",
+		"max_link_width":       "16\n",
+	})
+	gate := NewIdleGate([]discovery.GPU{gpu}, func(devices []discovery.GPU) Source { return NewPCIe(devices) })
+	const width = `intel_gpu_pcie_current_link_width{` + i915Labels + `} 8`
+	const oldMax = `intel_gpu_pcie_max_link_width{` + i915Labels + `} 16`
+	const newMax = `intel_gpu_pcie_max_link_width{` + i915Labels + `} 32`
+	assertSamples(t, gate, []string{width, oldMax})
+	if err := os.Remove(filepath.Join(gpu.DevicePath, "current_link_width")); err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, gpu.DevicePath, map[string]string{"max_link_width": "32\n"})
+	assertSamples(t, gate, []string{newMax})
+	writeFiles(t, gpu.DevicePath, map[string]string{"power/runtime_status": "suspended\n"})
+	assertSamples(t, gate, []string{width, newMax})
+}
 
 type countingSource struct {
 	calls int
