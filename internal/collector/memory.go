@@ -120,8 +120,7 @@ func (c *Memory) emitI915Regions(ctx context.Context, g discovery.GPU, base []st
 		return err
 	}
 	// Opening the render node can resume a runtime-suspended i915 GPU.
-	status, _ := sysutil.ReadString(filepath.Join(g.DevicePath, "power", "runtime_status"))
-	if status == "suspended" || status == "suspending" {
+	if suspended, _ := runtimeSuspended(g); suspended {
 		return nil
 	}
 	regions, err := c.queryRegions(ctx, node, devNumberPath)

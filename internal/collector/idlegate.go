@@ -57,7 +57,7 @@ func (m zeroMetric) Write(out *dto.Metric) error {
 
 func zeroWhenSuspended(m prometheus.Metric) bool {
 	name := m.Desc().String()
-	return strings.Contains(name, "_frequency_actual_mhz") || strings.Contains(name, "_power_watts")
+	return strings.Contains(name, "_frequency_actual_mhz")
 }
 
 func (d *idleDevice) remember(m prometheus.Metric) {
