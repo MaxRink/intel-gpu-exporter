@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"unsafe"
 )
 
@@ -17,18 +18,17 @@ type i915QueryItem struct {
 	DataPtr uint64
 }
 
-// i915 memory region as reported by DRM_IOCTL_I915_QUERY / DRM_I915_QUERY_MEMORY_REGIONS.
 type memRegion struct {
 	Class, Instance uint16
-	Probed          uint64 // total bytes
-	Unallocated     uint64 // free bytes; equals Probed unless the caller has CAP_PERFMON
+	Probed          uint64
+	Unallocated     uint64
 }
 
 func (r memRegion) name() string {
 	switch r.Class {
 	case 0:
 		return fmt.Sprintf("system%d", r.Instance)
-	case 1:
+	case i915MemoryClassDevice:
 		return fmt.Sprintf("local%d", r.Instance)
 	}
 	return fmt.Sprintf("class%d_%d", r.Class, r.Instance)
@@ -36,11 +36,12 @@ func (r memRegion) name() string {
 
 const (
 	drmI915QueryMemRegions   = 4
+	i915MemoryClassDevice    = 1
 	i915QueryHeaderSize      = 16 // num_regions + rsvd[3]
 	i915MemoryRegionInfoSize = 88 // class, instance, rsvd0, probed, unallocated, rsvd1[8]
+	maxI915QueryBytes        = i915QueryHeaderSize + 256*i915MemoryRegionInfoSize
 )
 
-// parseI915MemRegions decodes a drm_i915_query_memory_regions buffer (little endian).
 func parseI915MemRegions(b []byte) ([]memRegion, error) {
 	if len(b) < i915QueryHeaderSize {
 		return nil, errors.New("short memory regions buffer")
@@ -69,13 +70,15 @@ func queryI915MemRegionsWith(ioctl func(*i915QueryItem) error) ([]memRegion, err
 	if err := ioctl(&item); err != nil {
 		return nil, err
 	}
-	if item.Length < i915QueryHeaderSize {
+	if item.Length < i915QueryHeaderSize || item.Length > maxI915QueryBytes {
 		return nil, fmt.Errorf("i915 memory regions query returned invalid length %d", item.Length)
 	}
 	buf := make([]byte, item.Length)
+	var pin runtime.Pinner
+	pin.Pin(&buf[0])
+	defer pin.Unpin()
 	item.DataPtr = uint64(uintptr(unsafe.Pointer(&buf[0])))
 	err := ioctl(&item)
-	runtime.KeepAlive(buf)
 	if err != nil {
 		return nil, err
 	}
@@ -85,11 +88,16 @@ func queryI915MemRegionsWith(ioctl func(*i915QueryItem) error) ([]memRegion, err
 	return parseI915MemRegions(buf[:item.Length])
 }
 
-// renderNode returns /dev/dri/renderD* for a PCI device directory.
-func renderNode(devRoot, devicePath string) (string, error) {
-	m, _ := filepath.Glob(filepath.Join(devicePath, "drm", "renderD*"))
-	if len(m) == 0 {
-		return "", os.ErrNotExist
+func renderNode(devRoot, devicePath string) (node, devNumberPath string, err error) {
+	dir := filepath.Join(devicePath, "drm")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", "", err
 	}
-	return filepath.Join(devRoot, "dri", filepath.Base(m[0])), nil
+	for _, entry := range entries {
+		if name := entry.Name(); strings.HasPrefix(name, "renderD") {
+			return filepath.Join(devRoot, "dri", name), filepath.Join(dir, name, "dev"), nil
+		}
+	}
+	return "", "", os.ErrNotExist
 }

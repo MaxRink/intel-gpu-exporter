@@ -285,10 +285,8 @@ func (c *IntelGPUTop) consume(r io.Reader) {
 			continue
 		}
 		if depth == 0 {
-			if b != '{' || !isSampleStartBoundary(prev) {
-				if !isJSONSpace(b) {
-					prev = b
-				}
+			if inStr || b != '{' || !isSampleStartBoundary(prev) {
+				advance(b)
 				continue
 			}
 		}

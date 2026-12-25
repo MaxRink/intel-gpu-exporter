@@ -447,3 +447,52 @@ func TestFdinfoDrmClientsReadsOnlyListedPIDs(t *testing.T) {
 		t.Fatalf("want only the listed DRM client pid 30, got:\n%s", got)
 	}
 }
+
+func TestFdinfoUpdateSkipsNonDRMFds(t *testing.T) {
+	skippedTargets := []string{
+		"socket:[12345]",
+		"pipe:[67890]",
+		"anon_inode:[eventpoll]",
+	}
+	fixtures := make([]string, len(skippedTargets)+1)
+	for i := range fixtures {
+		fixtures[i] = "fdinfo_i915.txt"
+	}
+	root := fakeProcRoot(t, procSpec{pid: "5", comm: "ffmpeg", fdinfos: fixtures})
+	mkdirAll(t, filepath.Join(root, "5", "fd"))
+	for i, target := range skippedTargets {
+		if err := os.Symlink(target, filepath.Join(root, "5", "fd", string(rune('3'+i)))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	drmFD := string(rune('3' + len(skippedTargets)))
+	if err := os.Symlink("/dev/dri/renderD128", filepath.Join(root, "5", "fd", drmFD)); err != nil {
+		t.Fatal(err)
+	}
+	want := `intel_gpu_client_engine_time_seconds_total{comm="ffmpeg",driver="i915",engine="render",pci="0000:00:02.0",pid="5"} 9.204536832`
+	if got := samples(t, NewFdinfo(root, 0)); !slices.Contains(got, want) {
+		t.Errorf("procfs pseudo-fds must be skipped and DRM fd counted once; got %v", got)
+	}
+}
+
+func TestFdinfoUpdateAllowsDRMNodeOutsideDevDri(t *testing.T) {
+	for _, target := range []string{"/gpu/renderD128", "/dev/gpu0", "/dev/ttyGPU", ""} {
+		name := target
+		if name == "" {
+			name = "missing_fd_symlink_fail_open"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := fakeProcRoot(t, procSpec{pid: "5", comm: "ffmpeg", fdinfos: []string{"fdinfo_i915.txt"}})
+			mkdirAll(t, filepath.Join(root, "5", "fd"))
+			if target != "" {
+				if err := os.Symlink(target, filepath.Join(root, "5", "fd", "3")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := `intel_gpu_client_engine_time_seconds_total{comm="ffmpeg",driver="i915",engine="render",pci="0000:00:02.0",pid="5"} 9.204536832`
+			if got := samples(t, NewFdinfo(root, 0)); !slices.Contains(got, want) {
+				t.Errorf("possible DRM fd %q was omitted; got %v", target, got)
+			}
+		})
+	}
+}

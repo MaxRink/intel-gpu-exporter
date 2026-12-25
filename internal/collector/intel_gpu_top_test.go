@@ -506,3 +506,17 @@ func TestIntelGPUTopConsumeRecoversFromUnbalancedInput(t *testing.T) {
 		}
 	})
 }
+
+func TestIntelGPUTopConsumeIgnoresObjectsInStringsBetweenSamples(t *testing.T) {
+	c := newTestGPUTop(t, "intel_gpu_top")
+	c.consume(strings.NewReader(`[{"rc6":{"value":97.25}},"junk,{}","escaped quote: \",{}"]`))
+	assertSamplesContainRC6 := func(want string) {
+		t.Helper()
+		if !slices.Contains(samples(t, c), `intel_gpu_gputop_rc6_ratio{source="intel_gpu_top"} `+want) {
+			t.Fatalf("latest = %+v, want rc6=%s", c.latest, want)
+		}
+	}
+	assertSamplesContainRC6("97.25")
+	c.consume(strings.NewReader(`["junk,{}",{"rc6":{"value":42}}]`))
+	assertSamplesContainRC6("42")
+}
